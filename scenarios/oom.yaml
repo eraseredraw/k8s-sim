@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: leaky-app
+  labels:
+    app: leaky
+spec:
+  containers:
+  - name: app
+    image: python:3.12
+    resources:
+      requests:
+        cpu: 100m
+        memory: 32Mi
+      limits:
+        cpu: 500m
+        memory: 64Mi   # tiny limit -> OOMKilled (exit 137) after ~6s

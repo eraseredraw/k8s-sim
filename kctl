@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""kctl — kubectl-shaped simulator CLI.
+
+Runs entirely on top of a JSON state file; no cluster, no Docker.
+Designed for learning kubectl workflows on a phone (Termux).
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import click  # noqa: E402
+from rich.console import Console  # noqa: E402
+
+from commands.apply import apply  # noqa: E402
+from commands.delete import delete  # noqa: E402
+from commands.describe import describe  # noqa: E402
+from commands.events import events_cmd  # noqa: E402
+from commands.exec_cmd import exec_cmd  # noqa: E402
+from commands.get import get  # noqa: E402
+from commands.logs import logs  # noqa: E402
+from core import controller  # noqa: E402
+from core.resources import PHASE_COLORS, humanize_age, now  # noqa: E402
+from core.state import StateStore  # noqa: E402
+
+console = Console()
+
+SIM_VERSION = "v1.29.4-sim"
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.version_option(SIM_VERSION, "-v", "--version")
+def cli() -> None:
+    """kctl — Kubernetes simulator for Termux.
+
+    Full kubectl-like workflow on top of a JSON state file.
+    Try:  kctl apply -f scenarios/healthy.yaml && kctl get pods
+    """
+
+
+cli.add_command(apply)
+cli.add_command(get)
+cli.add_command(delete)
+cli.add_command(describe)
+cli.add_command(logs)
+cli.add_command(exec_cmd)
+cli.add_command(events_cmd, name="events")
+
+
+@cli.command(name="cluster-info")
+def cluster_info() -> None:
+    """Cluster summary: nodes, pods by phase, warnings."""
+    store = StateStore()
+    state = store.load()
+    controller.reconcile(state)
+    store.save(state)
+
+    console.print(f"[bold cyan]Kubernetes master[/] is running at "
+                  f"https://127.0.0.1:6443 ({SIM_VERSION})")
+    pods = state["resources"]["pods"]
+    phases: dict[str, int] = {}
+    for p in pods:
+        phases[p["status"]["phase"]] = phases.get(p["status"]["phase"], 0) + 1
+    ready_nodes = sum(1 for n in state["nodes"] if n["status"] == "Ready")
+    console.print(f"[bold cyan]Nodes:[/] {ready_nodes}/{len(state['nodes'])} Ready")
+    console.print(f"[bold cyan]Pods:[/] {len(pods)} total")
+    for phase, count in sorted(phases.items(), key=lambda kv: -kv[1]):
+        color = PHASE_COLORS.get(phase, "white")
+        console.print(f"  [{color}]■ {phase}[/]: {count}")
+    console.print(f"[bold cyan]Services:[/] {len(state['resources']['services'])}")
+    console.print(f"[bold cyan]Deployments:[/] {len(state['resources']['deployments'])}")
+    warnings = [e for e in state["events"] if e["type"] == "Warning"]
+    if warnings:
+        console.print(f"[bold red]Recent warnings:[/] {len(warnings)}")
+        for e in warnings[-3:]:
+            console.print(f"  {e['reason']}: {e['message']}")
+
+
+@cli.command(name="reset")
+@click.option("--yes", is_flag=True, help="Skip confirmation")
+def reset(yes: bool) -> None:
+    """Wipe cluster state back to a fresh 4-node cluster."""
+    store = StateStore()
+    if yes or click.confirm("Destroy all simulated resources?"):
+        store.reset()
+        console.print("[green]cluster reset: 4 nodes, empty workloads[/]")
+
+
+@cli.command(name="scale")
+@click.argument("deployment_name", type=str)
+@click.argument("replicas", type=int)
+@click.option("-n", "--namespace", default="default", show_default=True)
+def scale(deployment_name: str, replicas: int, namespace: str) -> None:
+    """Scale a deployment (bonus verb; kubectl scale deploy NAME --replicas=N)."""
+    store = StateStore()
+    state = store.load()
+    dep = next((d for d in state["resources"]["deployments"]
+                if d["name"] == deployment_name and d["namespace"] == namespace), None)
+    if dep is None:
+        console.print(f"[bold red]Error from server (NotFound):[/] "
+                      f"deployments \"{deployment_name}\" not found")
+        raise SystemExit(1)
+    controller.scale_deployment(state, dep, replicas)
+    controller.reconcile(state)
+    store.save(state)
+    console.print(f"deployment/{deployment_name} scaled (replicas: {replicas})")
+
+
+@cli.command(name="create")
+@click.argument("what", type=str)
+@click.argument("name", type=str)
+def create(what: str, name: str) -> None:
+    """Create a namespace (kctl create namespace dev)."""
+    if what not in ("namespace", "ns"):
+        console.print("[red]only 'create namespace NAME' is supported[/]")
+        raise SystemExit(1)
+    store = StateStore()
+    state = store.load()
+    if name in state["namespaces"]:
+        console.print(f"[yellow]namespace/{name} already exists[/]")
+        return
+    state["namespaces"].append(name)
+    store.save(state)
+    console.print(f"namespace/{name} created")
+
+
+@cli.command(name="top")
+def top() -> None:
+    """Bonus: node resource utilisation table."""
+    store = StateStore()
+    state = store.load()
+    controller.reconcile(state)
+    store.save(state)
+    from rich.table import Table
+    table = Table(title="NODE UTILISATION", header_style="bold")
+    table.add_column("NODE")
+    table.add_column("CPU %", justify="right")
+    table.add_column("MEMORY %", justify="right")
+    table.add_column("PODS", justify="right")
+    for n in state["nodes"]:
+        cpu_pct = int(100 * n["usedCpuMillicores"] / max(1, n["allocatableCpuMillicores"]))
+        mem_pct = int(100 * n["usedMemoryMi"] / max(1, n["allocatableMemoryMi"]))
+        pod_count = sum(1 for p in state["resources"]["pods"]
+                        if p["status"].get("node") == n["name"])
+        color = "green" if cpu_pct < 60 else "yellow" if cpu_pct < 85 else "red"
+        table.add_row(n["name"], f"[{color}]{cpu_pct}%[/]",
+                      f"[{color}]{mem_pct}%[/]", str(pod_count))
+    console.print(table)
+
+
+@cli.command(name="ages")
+def ages() -> None:
+    """Bonus: how long each pod has been alive (debug aid)."""
+    store = StateStore()
+    state = store.load()
+    controller.reconcile(state)
+    store.save(state)
+    for p in state["resources"]["pods"]:
+        st = p["status"]
+        total = now() - st["created_at"]
+        console.print(f"{p['namespace']}/{p['name']:<24} "
+                      f"age={humanize_age(total):<6} "
+                      f"restarts={st['restarts']:<4} phase={st['phase']}")
+
+
+if __name__ == "__main__":
+    cli()

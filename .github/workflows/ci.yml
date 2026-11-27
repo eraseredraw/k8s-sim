@@ -1,0 +1,64 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Lint (basic import check)
+        run: python3 -m compileall -q core commands kctl
+      - name: Smoke — healthy scenario
+        run: |
+          python3 kctl apply -f scenarios/healthy.yaml
+          python3 kctl get pods | grep -E 'nginx|Running|ContainerCreating'
+          sleep 4
+          python3 kctl get pods | grep Running
+          python3 kctl describe pod nginx | grep -E 'Status|Running'
+          python3 kctl logs nginx | head -3
+      - name: Smoke — crash loop
+        run: |
+          python3 kctl apply -f scenarios/crash_loop.yaml
+          sleep 12
+          OUT=$(python3 kctl get pods)
+          echo "$OUT"
+          echo "$OUT" | grep CrashLoopBackOff
+          python3 kctl describe pod broken-api | grep -E 'BackOff|exit code 1'
+      - name: Smoke — pending scheduling failure
+        run: |
+          python3 kctl apply -f scenarios/pending.yaml
+          python3 kctl describe pod big-data-job | grep FailedScheduling
+          python3 kctl get pods | grep Pending
+      - name: Smoke — OOM kill
+        run: |
+          python3 kctl apply -f scenarios/oom.yaml
+          sleep 12
+          python3 kctl get pods | grep -E 'OOMKilled|CrashLoopBackOff'
+          python3 kctl logs leaky-app | grep -i 'memory\|OOM\|malloc'
+      - name: Smoke — deployment self-healing + scale + service
+        run: |
+          python3 kctl apply -f scenarios/deployment.yaml
+          sleep 6
+          python3 kctl get pods -o json > /tmp/pods.json
+          N1=$(python3 -c "import json; print(len([p for p in json.load(open('/tmp/pods.json')) if p['name'].startswith('web-')]))")
+          POD=$(python3 -c "import json; print([p['name'] for p in json.load(open('/tmp/pods.json')) if p['name'].startswith('web-')][0])")
+          python3 kctl delete pod "$POD"
+          sleep 2
+          python3 kctl get pods -o json > /tmp/pods2.json
+          N2=$(python3 -c "import json; print(len([p for p in json.load(open('/tmp/pods2.json')) if p['name'].startswith('web-')]))")
+          echo "pods after delete: $N2 (was $N1)"
+          test "$N2" -ge "$N1"   # controller respawned
+          python3 kctl get services | grep web-svc
+          python3 kctl get services | grep '10.96.'
+          python3 kctl scale web 5
+          sleep 6
+          python3 kctl get deploy | grep '5/5'
+          python3 kctl cluster-info
+          python3 kctl exec nginx -- ls /etc
+      - name: Cleanup
+        run: |
+          python3 kctl delete deployment web
+          python3 kctl reset --yes

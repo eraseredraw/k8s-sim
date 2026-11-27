@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-api
+  labels:
+    app: api
+spec:
+  containers:
+  - name: api
+    image: crash-image:latest   # exits with code 1 after ~4s -> CrashLoopBackOff
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
